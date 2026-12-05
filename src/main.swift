@@ -136,17 +136,26 @@ func unpair(_ d: IOBluetoothDevice) -> Bool {
     return true
 }
 
-/// Ждёт геймпад с заданным адресом в режиме сопряжения (PS + Create) и спаривает.
+/// Перепривязка геймпада, стоящего в режиме сопряжения (PS + Create).
+/// address задан — ждём именно его (пару уже удалили снаружи).
+/// address = nil — ищем любые геймпады в эфире, choose выбирает один; если у него
+/// на Маке осталась старая пара — удаляем её и спариваем заново.
 final class Repairer: NSObject, IOBluetoothDeviceInquiryDelegate, IOBluetoothDevicePairDelegate {
-    let address: String
-    let deadline = Date().addingTimeInterval(90)
+    let address: String?
+    let deadline: Date
+    let choose: ([IOBluetoothDevice]) -> IOBluetoothDevice?
     let done: (Bool, String?) -> Void
     var inquiry: IOBluetoothDeviceInquiry?
     var pair: IOBluetoothDevicePair?
+    var found: [String: IOBluetoothDevice] = [:]
     var finished = false
 
-    init(address: String, done: @escaping (Bool, String?) -> Void) {
+    init(address: String?,
+         choose: @escaping ([IOBluetoothDevice]) -> IOBluetoothDevice? = { $0.first },
+         done: @escaping (Bool, String?) -> Void) {
         self.address = address
+        self.deadline = Date().addingTimeInterval(address == nil ? 40 : 90)
+        self.choose = choose
         self.done = done
     }
 
@@ -166,23 +175,55 @@ final class Repairer: NSObject, IOBluetoothDeviceInquiryDelegate, IOBluetoothDev
     }
 
     func deviceInquiryDeviceFound(_ sender: IOBluetoothDeviceInquiry!, device: IOBluetoothDevice!) {
-        guard !finished, pair == nil, normalize(device.addressString ?? "") == address else { return }
-        sender.stop()
-        let p = IOBluetoothDevicePair(device: device)!
-        p.delegate = self
-        pair = p
-        let r = p.start()
-        if r != kIOReturnSuccess { finish(false, "сопряжение не запустилось (0x\(String(r, radix: 16)))") }
+        guard !finished, pair == nil else { return }
+        let addr = normalize(device.addressString ?? "")
+        if let address {
+            guard addr == address else { return }
+            sender.stop()
+            beginPair(device)
+        } else if isGamepad(device) {
+            found[addr] = device   // телевизоры, наушники и пр. в эфире пропускаем
+        }
     }
 
     func deviceInquiryComplete(_ sender: IOBluetoothDeviceInquiry!, error: IOReturn, aborted: Bool) {
         guard !finished, pair == nil else { return }
+        if address == nil, !found.isEmpty {
+            let list = found.values.sorted { ($0.addressString ?? "") < ($1.addressString ?? "") }
+            guard let d = choose(list) else { finish(false, nil); return }
+            replace(d)
+            return
+        }
         if Date() < deadline {
             sender.clearFoundDevices()
             _ = sender.start()         // не нашли за 8 с — ищем дальше
         } else {
-            finish(false, "геймпад не появился за 90 с — горела ли полоса быстрыми вспышками?")
+            let secs = address == nil ? 40 : 90
+            finish(false, "геймпад не появился за \(secs) с — мигала ли полоса быстрыми вспышками (PS + Create)?")
         }
+    }
+
+    /// Старая пара мешает: Мак считает, что знает геймпад, а тот уже привязан к PS5.
+    func replace(_ d: IOBluetoothDevice) {
+        guard d.isPaired() else { beginPair(d); return }
+        let addr = d.addressString ?? ""
+        guard unpair(d) else {
+            finish(false, "macOS не дала удалить старую пару (закрытый метод недоступен) — удалите её в настройках Bluetooth: \(normalize(addr))")
+            return
+        }
+        // Мак отпускает удалённую пару не мгновенно; берём свежий объект устройства.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            guard !self.finished else { return }
+            self.beginPair(IOBluetoothDevice(addressString: addr) ?? d)
+        }
+    }
+
+    func beginPair(_ d: IOBluetoothDevice) {
+        let p = IOBluetoothDevicePair(device: d)!
+        p.delegate = self
+        pair = p
+        let r = p.start()
+        if r != kIOReturnSuccess { finish(false, "сопряжение не запустилось (0x\(String(r, radix: 16)))") }
     }
 
     // DualSense сопрягается без PIN; если система всё же спросит — подтверждаем.
@@ -287,6 +328,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         symbol?.isTemplate = true
         button.image = symbol
 
+        if repairer != nil {
+            button.attributedTitle = NSAttributedString(string: " ⏳")
+            button.toolTip = repairStatus
+            return
+        }
         if pads.isEmpty {
             button.attributedTitle = NSAttributedString(string: "")
             button.toolTip = "Геймпады не подключены"
@@ -332,20 +378,26 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Сопряжённые
 
     var repairer: Repairer?
-    var repairingTitle = ""
+    var repairStatus = ""
 
     func renderPaired() {
-        let header = disabled("Сопряжённые")
-        menu.addItem(header)
-
         if repairer != nil {
-            menu.addItem(disabled("⏳ \(repairingTitle): зажмите PS + Create до частых вспышек"))
+            menu.addItem(disabled("⏳ \(repairStatus)"))
             let c = NSMenuItem(title: "Отменить сопряжение", action: #selector(cancelRepair), keyEquivalent: "")
             c.target = self
             menu.addItem(c)
             return
         }
 
+        let scan = NSMenuItem(title: "Спарить геймпад в режиме сопряжения…", action: #selector(pairFromAir), keyEquivalent: "")
+        scan.target = self
+        scan.toolTip = "Зажмите на геймпаде PS + Create до частых вспышек, потом выберите этот пункт"
+        menu.addItem(scan)
+
+        // Список пар с подписями и «Забыть и спарить заново» — скрыт из меню
+        // (2026-12-05): поиск в эфире выше покрывает задачу. Код действий оставлен.
+        /*
+        menu.addItem(disabled("Сопряжённые"))
         let pads = pairedPads()
         if pads.isEmpty { menu.addItem(disabled("нет")) }
         for p in pads {
@@ -370,6 +422,56 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             mi.submenu = sub
             menu.addItem(mi)
         }
+        */
+    }
+
+    // Зажали PS + Create → ищем геймпады в эфире → старая пара удаляется, новая создаётся.
+    @objc func pairFromAir() {
+        guard repairer == nil else { return }
+        repairStatus = "Ищу геймпад в режиме сопряжения (PS + Create)…"
+        let r = Repairer(address: nil, choose: { [weak self] list in
+            self?.choosePad(list)
+        }, done: { [weak self] ok, why in
+            self?.repairFinished(ok, why)
+        })
+        repairer = r
+        r.start()
+        refresh()
+    }
+
+    func choosePad(_ list: [IOBluetoothDevice]) -> IOBluetoothDevice? {
+        func title(_ d: IOBluetoothDevice) -> String {
+            let addr = normalize(d.addressString ?? "?")
+            let name = (d.name ?? "Геймпад").replacingOccurrences(of: " Wireless Controller", with: "")
+            return "\(name) …\(addr.suffix(5))" + (d.isPaired() ? " — была пара, перепривяжу" : " — новый")
+        }
+        if list.count == 1 {
+            repairStatus = "Спариваю \(title(list[0]))…"
+            refresh()
+            return list[0]
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "В режиме сопряжения несколько геймпадов"
+        alert.informativeText = "Какой спарить с Маком?"
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26))
+        popup.addItems(withTitles: list.map(title))
+        alert.accessoryView = popup
+        alert.addButton(withTitle: "Спарить")
+        alert.addButton(withTitle: "Отмена")
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let d = list[popup.indexOfSelectedItem]
+        repairStatus = "Спариваю \(title(d))…"
+        refresh()
+        return d
+    }
+
+    func repairFinished(_ ok: Bool, _ why: String?) {
+        repairer = nil
+        if !ok, let why { failRepair("Не получилось: \(why).") }
+        // После сопряжения геймпад доезжает до GameController не сразу.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refresh() }
+        refresh()
     }
 
     func pad(_ sender: NSMenuItem) -> PairedPad? {
@@ -416,15 +518,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             failRepair("macOS не дала удалить пару (закрытый метод недоступен). Удалите её в настройках Bluetooth: \(p.address).")
             return
         }
-        repairingTitle = p.title
-        let r = Repairer(address: p.address) { [weak self] ok, why in
-            guard let self else { return }
-            self.repairer = nil
-            if !ok, let why { self.failRepair("Не получилось: \(why).") }
-            // После сопряжения геймпад доезжает до GameController не сразу.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.refresh() }
-            self.refresh()
-        }
+        repairStatus = "\(p.title): зажмите PS + Create до частых вспышек"
+        let r = Repairer(address: p.address, done: { [weak self] ok, why in
+            self?.repairFinished(ok, why)
+        })
         repairer = r
         // Мак отпускает удалённую пару не мгновенно — даём секунду.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { r.start() }
