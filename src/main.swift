@@ -264,6 +264,9 @@ func runPaired() {
 }
 
 func runOnce() {
+    // Как и в строке меню: без флага процесс из терминала считается фоновым
+    // и GameController отдаёт пустой список (проверено 2026-12-05 на живом DualSense).
+    GCController.shouldMonitorBackgroundEvents = true
     // Геймпады появляются в GCController.controllers() не мгновенно —
     // даём фреймворку время на перечисление.
     RunLoop.main.run(until: Date().addingTimeInterval(1.5))
