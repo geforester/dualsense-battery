@@ -1,6 +1,7 @@
 #!/bin/bash
 # Собирает «DualSense Battery.app» в /Applications и CLI-симлинк в ~/.local/bin.
-# Разрешений (TCC) GameController не требует, поэтому хватает ad-hoc подписи.
+# GameController разрешений не требует; для списка/перепривязки пар нужен Bluetooth —
+# macOS один раз спросит доступ (описание — NSBluetoothAlwaysUsageDescription).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,7 +13,7 @@ ID=com.geforester.dualsense-battery
 mkdir -p "$APP/Contents/MacOS" "$BIN_DIR"
 
 echo "==> Компиляция"
-swiftc -O -framework AppKit -framework GameController \
+swiftc -O -framework AppKit -framework GameController -framework IOBluetooth \
     -o "$APP/Contents/MacOS/$EXE" "$ROOT/src/main.swift"
 
 cat > "$APP/Contents/Info.plist" <<PLISTEOF
@@ -27,6 +28,8 @@ cat > "$APP/Contents/Info.plist" <<PLISTEOF
     <key>CFBundleShortVersionString</key>  <string>1.0</string>
     <key>CFBundleVersion</key>             <string>1</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Показать сопряжённые геймпады и перепривязать вернувшийся с PS5.</string>
     <key>LSMinimumSystemVersion</key>      <string>13.0</string>
     <!-- Только иконка в строке меню, без дока. -->
     <key>LSUIElement</key>                 <true/>
